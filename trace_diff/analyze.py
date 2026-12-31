@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
-from typing import Optional
+from collections import defaultdict, deque
+from heapq import heappop, heappush
+from typing import Callable, Iterable, Optional
 
 from .models import (
     CriticalPathResult,
@@ -15,7 +16,8 @@ from .models import (
     TraceAnalysis,
 )
 
-_EPS = 1e-9
+# Timestamps are whole nanoseconds at best, so less than half a nanosecond is floating-point noise.
+_EPS = 5e-7
 
 
 def _merge_intervals(intervals: list[tuple[float, float]]) -> list[tuple[float, float]]:
@@ -55,9 +57,9 @@ def _compute_depths(
     roots: list[str],
 ) -> dict[str, int]:
     depth: dict[str, int] = {}
-    queue: list[tuple[str, int]] = [(rid, 0) for rid in roots]
+    queue: deque[tuple[str, int]] = deque((rid, 0) for rid in roots)
     while queue:
-        sid, d = queue.pop(0)
+        sid, d = queue.popleft()
         if sid in depth:
             continue
         depth[sid] = d
@@ -70,6 +72,47 @@ def _compute_depths(
     return depth
 
 
+class _LatestFirst:
+    """Hands out spans going back in time: the one that ended last before a given moment."""
+
+    def __init__(self, spans: Iterable[Span], prefer: Callable[[Span], tuple]) -> None:
+        self._spans = sorted(spans, key=lambda s: -s.end_ms)
+        self._prefer = prefer
+        self._next = 0
+        self._running: list[tuple[tuple, int, Span]] = []
+
+    def pick(self, lower: float, upper: float) -> Optional[Span]:
+        """Return the span with the latest end inside [lower, upper]; `upper` must not grow between calls."""
+        limit = upper
+        while True:
+            while self._next < len(self._spans) and self._spans[self._next].end_ms >= limit - _EPS:
+                span = self._spans[self._next]
+                heappush(self._running, (self._prefer(span), self._next, span))
+                self._next += 1
+            while self._running:
+                span = self._running[0][2]
+                if min(span.end_ms, upper) > max(span.start_ms, lower) + _EPS:
+                    return span
+                heappop(self._running)
+            if self._next == len(self._spans) or self._spans[self._next].end_ms <= lower + _EPS:
+                return None
+            limit = self._spans[self._next].end_ms
+
+
+class _Window:
+    """A stretch of one span that the backward walk is working through."""
+
+    __slots__ = ("span", "start", "end", "children", "after", "followed")
+
+    def __init__(self, span: Span, start: float, end: float, children: _LatestFirst, after: Optional[Span]) -> None:
+        self.span = span
+        self.start = start
+        self.end = end
+        self.children = children
+        self.after = after  # the span that begins where the rest of this window ends
+        self.followed: set[str] = set()
+
+
 def _compute_critical_path(
     spans_by_id: dict[str, Span],
     children: dict[str, list[str]],
@@ -77,32 +120,16 @@ def _compute_critical_path(
     trace_start_ms: float,
     trace_end_ms: float,
 ) -> CriticalPathResult:
-    """Exact recursive critical path with merged parent-child waiting and explicit depends_on DAG edges."""
-    if not spans_by_id:
-        return CriticalPathResult(
-            span_ids=[],
-            span_names=[],
-            op_keys=[],
-            total_ms=0.0,
-            coverage_pct=0.0,
-            longest_span_id=None,
-            segments=[],
-        )
+    """Walk back from the end of the trace, always continuing with what the next span was waiting for.
 
-    # Pick terminal span ending at trace_end_ms (prefer root or longest duration on tie)
-    terminal = max(
-        spans_by_id.values(),
-        key=lambda s: (
-            round(s.end_ms, 9),
-            1 if s.parent_id is None or s.parent_id not in spans_by_id else 0,
-            s.duration_ms,
-        ),
-    )
-
+    Inside a span that is an explicit `depends_on` predecessor of the span just left, otherwise the
+    child that ended last; time in between belongs to the enclosing span. Every moment in which some
+    span runs is on the path, except while a `depends_on` edge outside any running parent is waiting.
+    """
     segments: list[CriticalPathSegment] = []
-    visiting: set[str] = set()
+    open_ids: set[str] = set()
 
-    def _emit_segment(span: Span, start: float, end: float) -> None:
+    def _emit(span: Span, start: float, end: float) -> None:
         if end > start + _EPS:
             segments.append(
                 CriticalPathSegment(
@@ -115,134 +142,88 @@ def _compute_critical_path(
                 )
             )
 
-    def _follow_dependency(span: Span, target_start: float) -> None:
-        """If span declares explicit depends_on edges, trace the latest finishing predecessor."""
-        best_dep: Optional[Span] = None
+    def _predecessor(span: Span, lower: float, upper: float, followed: set[str]) -> Optional[Span]:
+        """The `depends_on` target of `span` that finished last, if it finished inside (lower, upper]."""
+        best: Optional[Span] = None
         for dep_id in span.depends_on:
             dep = spans_by_id.get(dep_id)
-            if dep is None or dep.id in visiting:
+            if dep is None or dep_id in open_ids or dep_id in followed:
                 continue
-            if dep.end_ms <= target_start + _EPS:
-                if best_dep is None or dep.end_ms > best_dep.end_ms + _EPS or (
-                    abs(dep.end_ms - best_dep.end_ms) <= _EPS and dep.duration_ms > best_dep.duration_ms
-                ):
-                    best_dep = dep
-        if best_dep is not None:
-            _walk_span(best_dep, best_dep.start_ms, best_dep.end_ms)
+            if lower + _EPS < dep.end_ms <= upper + _EPS:
+                if best is None or (dep.end_ms, dep.duration_ms) > (best.end_ms, best.duration_ms):
+                    best = dep
+        return best
 
-    def _walk_span(span: Span, win_start: float, win_end: float) -> None:
-        if win_end <= win_start + _EPS:
-            return
-        if span.id in visiting:
-            _emit_segment(span, win_start, win_end)
-            return
+    def _walk(span: Span, start: float, end: float, after: Optional[Span] = None) -> None:
+        """Attribute [start, end] of `span` to itself and its descendants. Not recursive: traces nest deeply."""
+        stack: list[_Window] = []
 
-        visiting.add(span.id)
-        try:
-            cur_end = win_end
-            # Candidate children that overlap the active window
-            child_spans = [
-                spans_by_id[cid]
-                for cid in children.get(span.id, [])
-                if cid in spans_by_id and cid not in visiting
-            ]
+        def _enter(span: Span, start: float, end: float, after: Optional[Span]) -> None:
+            if end <= start + _EPS:
+                return
+            open_ids.add(span.id)
+            kids = [spans_by_id[cid] for cid in children.get(span.id, ()) if cid not in open_ids]
+            stack.append(_Window(span, start, end, _LatestFirst(kids, lambda s: (-s.duration_ms,)), after))
 
-            while cur_end > win_start + _EPS:
-                best_child: Optional[Span] = None
-                best_end = win_start
-                for child in child_spans:
-                    clipped_end = min(child.end_ms, cur_end)
-                    clipped_start = max(child.start_ms, win_start)
-                    if clipped_end <= clipped_start + _EPS:
-                        continue
-                    if clipped_end > best_end + _EPS or (
-                        best_child is not None
-                        and abs(clipped_end - best_end) <= _EPS
-                        and child.duration_ms > best_child.duration_ms
-                    ):
-                        best_end = clipped_end
-                        best_child = child
+        _enter(span, start, end, after)
+        while stack:
+            win = stack[-1]
+            step: Optional[Span] = None
+            if win.end > win.start + _EPS:
+                if win.after is not None and win.after.depends_on:
+                    step = _predecessor(win.after, win.start, win.end, win.followed)
+                    if step is not None:
+                        win.followed.add(step.id)
+                if step is None:
+                    step = win.children.pick(win.start, win.end)
+                if step is None:
+                    _emit(win.span, win.start, win.end)
+            if step is None:
+                open_ids.discard(win.span.id)
+                stack.pop()
+                continue
+            step_end = min(step.end_ms, win.end)
+            step_start = min(max(step.start_ms, win.start), step_end)
+            _emit(win.span, step_end, win.end)
+            win.end = step_start
+            win.after = step
+            _enter(step, step_start, step_end, None)
 
-                if best_child is None:
-                    # No more children in [win_start, cur_end]; span itself owns the remainder.
-                    _emit_segment(span, win_start, cur_end)
-                    break
+    def _running_owner(span: Span, moment: float) -> Optional[Span]:
+        """`span` or its nearest ancestor that was already running just before `moment`."""
+        seen: set[str] = set()
+        current: Optional[Span] = span
+        while current is not None and current.id not in seen:
+            if current.start_ms < moment - _EPS and current.end_ms >= moment - _EPS:
+                return current
+            seen.add(current.id)
+            current = spans_by_id.get(current.parent_id) if current.parent_id else None
+        return None
 
-                # Span itself owns the tail [best_end, cur_end]
-                if cur_end > best_end + _EPS:
-                    _emit_segment(span, best_end, cur_end)
+    def _is_child(span: Span) -> bool:
+        return span.parent_id is not None and span.parent_id in spans_by_id
 
-                child_start = max(best_child.start_ms, win_start)
-                _walk_span(best_child, child_start, best_end)
-
-                # If child started after win_start and has explicit depends_on before child_start,
-                # follow the dependency only when it bridges inside [win_start, child_start].
-                if child_start > win_start + _EPS and best_child.depends_on:
-                    best_dep: Optional[Span] = None
-                    for dep_id in best_child.depends_on:
-                        dep = spans_by_id.get(dep_id)
-                        if dep is None or dep.id in visiting:
-                            continue
-                        if dep.end_ms <= child_start + _EPS and dep.end_ms > win_start + _EPS:
-                            if best_dep is None or dep.end_ms > best_dep.end_ms + _EPS:
-                                best_dep = dep
-                    if best_dep is not None:
-                        dep_end = min(best_dep.end_ms, child_start)
-                        dep_start = max(best_dep.start_ms, win_start)
-                        if dep_end > dep_start + _EPS:
-                            _walk_span(best_dep, dep_start, dep_end)
-                            cur_end = dep_start
-                            continue
-
-                cur_end = child_start
-        finally:
-            visiting.remove(span.id)
-
-    _walk_span(terminal, terminal.start_ms, terminal.end_ms)
-
-    # If terminal started after trace_start_ms (e.g., async child outliving parent or DAG chain),
-    # walk backwards through explicit depends_on, parent span, or latest preceding span.
-    safety = 0
-    while safety < len(spans_by_id) + 5:
-        safety += 1
-        earliest = min((seg.start_ms for seg in segments), default=trace_end_ms)
-        if earliest <= trace_start_ms + _EPS:
+    everything = _LatestFirst(spans_by_id.values(), lambda s: (_is_child(s), -s.duration_ms))
+    followed: set[str] = set()
+    moment = trace_end_ms
+    left: Optional[Span] = None
+    while moment > trace_start_ms + _EPS:
+        # The span just left may be a child that outlived its parent: go back to whichever
+        # ancestor was running, then to an explicit predecessor, then to any span at all.
+        step = _running_owner(left, moment) if left is not None else None
+        after = left if step is not None and step is not left else None
+        if step is None and left is not None:
+            step = _predecessor(left, trace_start_ms, moment, followed)
+            if step is not None:
+                followed.add(step.id)
+        if step is None:
+            step = everything.pick(trace_start_ms, moment)
+        if step is None:
             break
-        earliest_seg = min(segments, key=lambda seg: seg.start_ms)
-        anchor = spans_by_id.get(earliest_seg.span_id)
-        if anchor is None:
-            break
-
-        # 1. Explicit depends_on ending <= earliest
-        prev_span: Optional[Span] = None
-        for dep_id in anchor.depends_on:
-            dep = spans_by_id.get(dep_id)
-            if dep is not None and dep.start_ms < earliest - _EPS and dep.end_ms <= earliest + _EPS:
-                if prev_span is None or dep.end_ms > prev_span.end_ms + _EPS:
-                    prev_span = dep
-
-        # 2. Enclosing parent active before earliest
-        if prev_span is None and anchor.parent_id and anchor.parent_id in spans_by_id:
-            parent = spans_by_id[anchor.parent_id]
-            if parent.start_ms < earliest - _EPS:
-                prev_span = parent
-
-        # 3. Any span spanning across earliest
-        if prev_span is None:
-            covering = [
-                s for s in spans_by_id.values()
-                if s.start_ms < earliest - _EPS and s.end_ms >= earliest - _EPS
-            ]
-            if covering:
-                prev_span = max(covering, key=lambda s: (s.start_ms, s.duration_ms))
-
-        if prev_span is None:
-            break
-
-        win_end = min(prev_span.end_ms, earliest)
-        if win_end <= prev_span.start_ms + _EPS:
-            break
-        _walk_span(prev_span, prev_span.start_ms, win_end)
+        done = len(segments)
+        _walk(step, step.start_ms, min(step.end_ms, moment), after)
+        moment = min(step.start_ms, moment)
+        left = spans_by_id[segments[-1].span_id] if len(segments) > done else step
 
     # Sort chronologically and merge adjacent segments from the same span
     segments.sort(key=lambda seg: (seg.start_ms, seg.end_ms))

@@ -192,3 +192,64 @@ def test_all_sample_files_parse_cleanly() -> None:
         assert len(trace.spans) >= 8
         # ensure valid JSON structure too
         json.loads((SAMPLES_DIR / fname).read_text(encoding="utf-8"))
+
+
+def _x(name: str, ts: float, dur: float, **more: object) -> dict[str, object]:
+    return {"ph": "X", "pid": 1, "tid": 1, "name": name, "ts": ts, "dur": dur, **more}
+
+
+def _be(ph: str, ts: float, name: str = "") -> dict[str, object]:
+    return {"ph": ph, "pid": 1, "tid": 1, "name": name, "ts": ts}
+
+
+def _parents(events: list[dict[str, object]]) -> dict[str, str | None]:
+    """Parent name of every span by name."""
+    spans = parse_trace(events).spans
+    names = {s.id: s.name for s in spans}
+    return {s.name: names[s.parent_id] if s.parent_id else None for s in spans}
+
+
+def test_detect_format_chrome_array_that_opens_with_metadata() -> None:
+    events = [{"ph": "M", "name": "process_name", "pid": 1, "args": {"name": "app"}}, _x("work", 0, 5)]
+    assert detect_format(events) == "chrome"
+    assert parse_trace(events).spans[0].service == "app"
+
+
+@pytest.mark.parametrize("value", [7.4, "acid", None])
+def test_flat_spans_with_an_unrelated_ph_field_stay_flat(value: object) -> None:
+    trace = parse_trace([{"id": "a", "name": "assay", "startMs": 0, "durationMs": 5, "ph": value}])
+    assert (trace.format, len(trace.spans)) == ("flat", 1)
+
+
+def test_chrome_events_that_share_an_id_are_all_kept() -> None:
+    trace = parse_trace([_x("a", 0, 1000, id="0x1"), _x("b", 2000, 1000, id="0x1"), _x("c", 2100, 10, id="0x1")])
+    assert [s.name for s in trace.spans] == ["a", "b", "c"]
+    assert len({s.id for s in trace.spans}) == 3
+    assert trace.spans[0].id == "0x1"
+    assert trace.spans[2].parent_id == trace.spans[1].id
+    assert any("2 Chrome event(s) repeat an id" in w for w in trace.warnings)
+
+
+@pytest.mark.parametrize("origin", [0, 123_456_789_012.345, 1_735_689_600_000_000])
+def test_chrome_child_that_ends_with_its_parent_is_linked_at_any_epoch(origin: float) -> None:
+    events = [_x("outer", origin + 4, 1000), _x("inner", origin + 704, 300)]
+    assert _parents(events) == {"outer": None, "inner": "outer"}
+
+
+def test_chrome_begin_end_pair_inside_a_complete_event() -> None:
+    events = [
+        _be("B", 0, "outer"), _x("middle", 10, 50), _be("B", 20, "inner"), _be("E", 30), _be("B", 70, "after"), _be("E", 80), _be("E", 100),
+    ]
+    assert _parents(events) == {"outer": None, "middle": "outer", "inner": "middle", "after": "outer"}
+
+
+def test_chrome_begin_end_pairs_that_only_touch_are_siblings() -> None:
+    events = [_be("B", 0, "first"), _be("E", 10), _be("B", 10, "second"), _be("E", 10)]
+    assert _parents(events) == {"first": None, "second": None}
+
+
+def test_chrome_events_in_any_order() -> None:
+    events = [_be("E", 100), _be("B", 20, "inner"), _be("B", 0, "outer"), _be("E", 40)]
+    trace = parse_trace(events)
+    assert {s.name: (s.start_ms, s.duration_ms) for s in trace.spans} == {"inner": (0.02, 0.02), "outer": (0.0, 0.1)}
+    assert _parents(events) == {"outer": None, "inner": "outer"}
