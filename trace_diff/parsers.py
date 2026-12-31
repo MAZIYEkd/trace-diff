@@ -72,6 +72,10 @@ def _parse_depends_on(raw: Any) -> list[str]:
     return []
 
 
+# Every event phase in the Trace Event Format. Another field that happens to be named "ph" is not one.
+_CHROME_PHASES = frozenset("BEXIiCbnestfPNODSTpFMVvRc(),")
+
+
 def detect_format(data: Any) -> str:
     """Detect trace format: 'otlp', 'chrome', or 'flat'."""
     if isinstance(data, dict):
@@ -88,7 +92,7 @@ def detect_format(data: Any) -> str:
         if not items:
             raise ValueError("Trace JSON array must contain objects.")
         # Any event will do: files often open with metadata events, which carry no timestamp.
-        if any("ph" in item for item in items):
+        if any(isinstance(item.get("ph"), str) and item["ph"] in _CHROME_PHASES for item in items):
             return "chrome"
         sample = items[0]
         if any(k in sample for k in ("startMs", "start_ms", "durationMs", "duration_ms")):

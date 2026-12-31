@@ -215,6 +215,12 @@ def test_detect_format_chrome_array_that_opens_with_metadata() -> None:
     assert parse_trace(events).spans[0].service == "app"
 
 
+@pytest.mark.parametrize("value", [7.4, "acid", None])
+def test_flat_spans_with_an_unrelated_ph_field_stay_flat(value: object) -> None:
+    trace = parse_trace([{"id": "a", "name": "assay", "startMs": 0, "durationMs": 5, "ph": value}])
+    assert (trace.format, len(trace.spans)) == ("flat", 1)
+
+
 def test_chrome_events_that_share_an_id_are_all_kept() -> None:
     trace = parse_trace([_x("a", 0, 1000, id="0x1"), _x("b", 2000, 1000, id="0x1"), _x("c", 2100, 10, id="0x1")])
     assert [s.name for s in trace.spans] == ["a", "b", "c"]

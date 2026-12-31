@@ -129,6 +129,9 @@ function parseBigIntNs(raw: unknown, fallback: bigint): bigint {
   throw new Error(`Invalid nanosecond timestamp: ${String(raw)}`);
 }
 
+/** Every event phase in the Trace Event Format. Another field that happens to be named "ph" is not one. */
+const CHROME_PHASES = new Set('BEXIiCbnestfPNODSTpFMVvRc(),');
+
 export function detectFormat(data: unknown): TraceFormat {
   if (isRecord(data)) {
     if ('resourceSpans' in data) return 'otlp';
@@ -140,7 +143,7 @@ export function detectFormat(data: unknown): TraceFormat {
     const sample = data.find(isRecord);
     if (!sample) throw new Error('Trace JSON array must contain objects.');
     // Any event will do: files often open with metadata events, which carry no timestamp.
-    if (data.some((item) => isRecord(item) && 'ph' in item)) return 'chrome';
+    if (data.some((item) => isRecord(item) && typeof item.ph === 'string' && CHROME_PHASES.has(item.ph))) return 'chrome';
     if ('startMs' in sample || 'start_ms' in sample || 'durationMs' in sample || 'duration_ms' in sample) {
       return 'flat';
     }
