@@ -14,7 +14,8 @@ import type {
   TraceFormat,
 } from './types';
 
-const EPS = 1e-9;
+// Timestamps are whole nanoseconds at best, so less than half a nanosecond is floating-point noise.
+const EPS = 5e-7;
 const DIFF_EPS = 1e-6;
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -138,7 +139,8 @@ export function detectFormat(data: unknown): TraceFormat {
     if (data.length === 0) return 'flat';
     const sample = data.find(isRecord);
     if (!sample) throw new Error('Trace JSON array must contain objects.');
-    if ('ph' in sample && 'ts' in sample) return 'chrome';
+    // Any event will do: files often open with metadata events, which carry no timestamp.
+    if (data.some((item) => isRecord(item) && 'ph' in item)) return 'chrome';
     if ('startMs' in sample || 'start_ms' in sample || 'durationMs' in sample || 'duration_ms' in sample) {
       return 'flat';
     }
@@ -267,33 +269,51 @@ function parseOtlp(data: Record<string, unknown>, name: string): Trace {
   return { name, format: 'otlp', spans, metadata, warnings };
 }
 
-function inferChromeParents(spans: Span[], threadKeys: Map<string, string>): void {
-  const byThread = new Map<string, Span[]>();
-  for (const span of spans) {
-    const tk = threadKeys.get(span.id) ?? '0:0';
-    const list = byThread.get(tk) ?? [];
-    list.push(span);
-    byThread.set(tk, list);
+/** A finished Chrome span with its bounds in whole nanoseconds from the start of the trace. */
+interface ChromeSpan {
+  span: Span;
+  order: number;
+  thread: string;
+  startNs: number;
+  endNs: number;
+  fromBegin: boolean;
+  beginParent: string | null;
+}
+
+/**
+ * Links each span without an explicit parent to the innermost span around it on the same thread.
+ * Begin/end pairs already know which pair they were opened in, so another pair counts only if it is
+ * that one; a complete ("X") event in between is closer and wins.
+ */
+function inferChromeParents(entries: ChromeSpan[]): void {
+  const byThread = new Map<string, ChromeSpan[]>();
+  for (const entry of entries) {
+    const list = byThread.get(entry.thread);
+    if (list) list.push(entry);
+    else byThread.set(entry.thread, [entry]);
   }
   for (const group of byThread.values()) {
-    group.sort((a, b) => a.startMs - b.startMs || b.durationMs - a.durationMs || a.id.localeCompare(b.id));
-    const stack: Span[] = [];
-    for (const span of group) {
-      while (stack.length > 0 && stack[stack.length - 1].endMs + EPS < span.startMs) {
-        stack.pop();
-      }
-      if (span.parentId === null && stack.length > 0) {
+    group.sort((a, b) => a.startNs - b.startNs || b.endNs - a.endNs || a.order - b.order);
+    const stack: ChromeSpan[] = [];
+    for (const entry of group) {
+      while (stack.length > 0 && stack[stack.length - 1].endNs < entry.startNs) stack.pop();
+      if (entry.span.parentId === null) {
+        entry.span.parentId = entry.beginParent;
         for (let i = stack.length - 1; i >= 0; i--) {
-          const cand = stack[i];
-          if (cand.startMs <= span.startMs + EPS && span.endMs <= cand.endMs + EPS) {
-            span.parentId = cand.id;
-            break;
-          }
+          const outer = stack[i];
+          if (outer.endNs < entry.endNs) continue;
+          if (entry.fromBegin && outer.fromBegin && outer.span.id !== entry.beginParent) continue;
+          entry.span.parentId = outer.span.id;
+          break;
         }
       }
-      stack.push(span);
+      stack.push(entry);
     }
   }
+}
+
+function firstGiven(...values: unknown[]): unknown {
+  return values.find((v) => v != null && v !== '') ?? null;
 }
 
 function parseChrome(data: unknown, name: string): Trace {
@@ -326,142 +346,162 @@ function parseChrome(data: unknown, name: string): Trace {
     return `pid:${pid}/tid:${tid}`;
   };
 
-  interface OpenFrame {
-    id: string;
-    name: string;
-    tsUs: number;
-    args: Record<string, unknown>;
-    cat?: unknown;
-    pid: string;
-    tid: string;
-  }
-
-  const spans: Span[] = [];
-  const threadKeys = new Map<string, string>();
-  const openStacks = new Map<string, OpenFrame[]>();
-  let maxTsUs = 0;
-  let counter = 0;
-
+  // Events may be written in any order, and begin/end pairs only match up in time order.
+  const timed: Array<{ tsUs: number; ev: Record<string, unknown> }> = [];
   for (const ev of events) {
-    if (!isRecord(ev)) continue;
-    const ph = ev.ph;
-    if (ph !== 'X' && ph !== 'B' && ph !== 'E') continue;
-    if (ev.ts == null) continue;
+    if (!isRecord(ev) || (ev.ph !== 'X' && ev.ph !== 'B' && ev.ph !== 'E') || ev.ts == null) continue;
     const tsUs = Number(ev.ts);
     if (!Number.isFinite(tsUs)) {
       warnings.push(`Skipping Chrome event '${String(ev.name)}' with invalid timestamp.`);
       continue;
     }
-    if (tsUs > maxTsUs) maxTsUs = tsUs;
+    timed.push({ tsUs, ev });
+  }
+  timed.sort((a, b) => a.tsUs - b.tsUs);
 
-    const pid = String(ev.pid ?? 0);
-    const tid = String(ev.tid ?? 0);
-    const tk = `${pid}:${tid}`;
-    const args = isRecord(ev.args) ? { ...ev.args } : {};
+  // Subtract the origin before converting: large timestamps in float milliseconds lose the last
+  // digits, and a child would then seem to end after its parent.
+  const originUs = timed.find(({ ev }) => ev.ph !== 'E')?.tsUs ?? null;
+  const baseUs = originUs ?? 0;
+  const toNs = (offsetUs: number) => Math.floor(offsetUs * 1000 + 0.5);
 
-    if (ph === 'X') {
-      let durUs = Number(ev.dur ?? 0);
-      if (!Number.isFinite(durUs)) durUs = 0;
-      if (durUs < 0) {
-        warnings.push(`Clock skew detected on Chrome event '${String(ev.name)}': negative duration clamped to 0 ms.`);
-        durUs = 0;
+  interface OpenFrame {
+    id: string;
+    order: number;
+    name: string;
+    startNs: number;
+    args: Record<string, unknown>;
+    cat: unknown;
+    pid: unknown;
+    tid: unknown;
+    thread: string;
+  }
+
+  const entries: ChromeSpan[] = [];
+  const openStacks = new Map<string, OpenFrame[]>();
+  const usedIds = new Set<string>();
+  let repeatedIds = 0;
+  let lastNs = 0;
+
+  /** Uses the event's own id if it is still free. Chrome also uses `id` to group events. */
+  const claimId = (args: Record<string, unknown>, ev: Record<string, unknown>, order: number): string => {
+    const given = firstGiven(args.id, ev.id);
+    const wanted = given !== null ? String(given) : `chrome-${order}`;
+    let id = wanted;
+    if (usedIds.has(id)) {
+      if (given !== null) repeatedIds += 1;
+      id = `${wanted}#${order}`;
+      while (usedIds.has(id)) id += "'";
+    }
+    usedIds.add(id);
+    return id;
+  };
+
+  const finish = (
+    begin: OpenFrame,
+    args: Record<string, unknown>,
+    endNs: number,
+    fromBegin: boolean,
+    beginParent: string | null
+  ) => {
+    const parentRaw = firstGiven(args.parentId, args.parent_id);
+    const attributes: Record<string, unknown> = { ...args };
+    if (begin.cat && !('category' in attributes)) attributes.category = String(begin.cat);
+    attributes.pid = begin.pid;
+    attributes.tid = begin.tid;
+    const span = makeSpan({
+      id: begin.id,
+      parentId: parentRaw !== null ? String(parentRaw) : null,
+      name: begin.name,
+      service: serviceLabel(String(begin.pid), String(begin.tid), args),
+      startMs: begin.startNs / 1_000_000,
+      durationMs: (endNs - begin.startNs) / 1_000_000,
+      status: normalizeStatus(args.status || (args.error ? 'error' : 'ok')),
+      attributes,
+      dependsOn: parseDependsOn(firstGiven(args.dependsOn, args.depends_on)),
+    });
+    entries.push({
+      span,
+      order: begin.order,
+      thread: begin.thread,
+      startNs: begin.startNs,
+      endNs,
+      fromBegin,
+      beginParent,
+    });
+  };
+
+  timed.forEach(({ tsUs, ev }, index) => {
+    const order = index + 1;
+    const startUs = tsUs - baseUs;
+    const startNs = toNs(startUs);
+    lastNs = Math.max(lastNs, startNs);
+    const pid = ev.pid ?? 0;
+    const tid = ev.tid ?? 0;
+    const thread = `${String(pid)}:${String(tid)}`;
+    const args = isRecord(ev.args) ? ev.args : {};
+
+    if (ev.ph === 'E') {
+      const stack = openStacks.get(thread);
+      const begin = stack?.pop();
+      if (!stack || !begin) {
+        warnings.push(
+          `Unmatched Chrome 'E' event '${String(ev.name)}' on pid=${String(pid)}, tid=${String(tid)}; ignored.`
+        );
+        return;
       }
-      if (tsUs + durUs > maxTsUs) maxTsUs = tsUs + durUs;
-      counter += 1;
-      const spanId = String(args.id ?? ev.id ?? `chrome-${counter}`);
-      const parentRaw = args.parentId ?? args.parent_id;
-      const parentId = parentRaw != null && parentRaw !== '' ? String(parentRaw) : null;
-      const status = normalizeStatus(args.status ?? (args.error ? 'error' : 'ok'));
-      if (ev.cat && !('category' in args)) args.category = String(ev.cat);
-      args.pid = ev.pid ?? 0;
-      args.tid = ev.tid ?? 0;
+      finish(begin, { ...begin.args, ...args }, startNs, true, stack[stack.length - 1]?.id ?? null);
+      return;
+    }
 
-      const span = makeSpan({
-        id: spanId,
-        parentId,
-        name: String(ev.name || 'unnamed'),
-        service: serviceLabel(pid, tid, args),
-        startMs: tsUs / 1000,
-        durationMs: durUs / 1000,
-        status,
-        attributes: args,
-        dependsOn: parseDependsOn(args.dependsOn ?? args.depends_on),
-      });
-      spans.push(span);
-      threadKeys.set(span.id, tk);
-    } else if (ph === 'B') {
-      counter += 1;
-      const spanId = String(args.id ?? ev.id ?? `chrome-${counter}`);
-      const stack = openStacks.get(tk) ?? [];
-      stack.push({ id: spanId, name: String(ev.name || 'unnamed'), tsUs, args, cat: ev.cat, pid, tid });
-      openStacks.set(tk, stack);
-    } else if (ph === 'E') {
-      const stack = openStacks.get(tk);
-      if (!stack || stack.length === 0) {
-        warnings.push(`Unmatched Chrome 'E' event '${String(ev.name)}' on pid=${pid}, tid=${tid}; ignored.`);
-        continue;
-      }
-      const begin = stack.pop()!;
-      const mergedArgs: Record<string, unknown> = { ...begin.args, ...args };
-      let durUs = tsUs - begin.tsUs;
-      if (durUs < 0) {
-        warnings.push(`Clock skew detected on paired B/E span '${begin.name}': end < begin; clamped to 0 ms.`);
-        durUs = 0;
-      }
-      const parentRaw = mergedArgs.parentId ?? mergedArgs.parent_id;
-      const parentId =
-        parentRaw != null && parentRaw !== ''
-          ? String(parentRaw)
-          : stack.length > 0
-          ? stack[stack.length - 1].id
-          : null;
-      const status = normalizeStatus(mergedArgs.status ?? (mergedArgs.error ? 'error' : 'ok'));
-      if (begin.cat && !('category' in mergedArgs)) mergedArgs.category = String(begin.cat);
-      mergedArgs.pid = ev.pid ?? 0;
-      mergedArgs.tid = ev.tid ?? 0;
+    const begin: OpenFrame = {
+      id: claimId(args, ev, order),
+      order,
+      name: String(ev.name || 'unnamed'),
+      startNs,
+      args,
+      cat: ev.cat,
+      pid,
+      tid,
+      thread,
+    };
+    if (ev.ph === 'B') {
+      const stack = openStacks.get(thread);
+      if (stack) stack.push(begin);
+      else openStacks.set(thread, [begin]);
+      return;
+    }
 
-      const span = makeSpan({
-        id: begin.id,
-        parentId,
-        name: begin.name,
-        service: serviceLabel(begin.pid, begin.tid, mergedArgs),
-        startMs: begin.tsUs / 1000,
-        durationMs: durUs / 1000,
-        status,
-        attributes: mergedArgs,
-        dependsOn: parseDependsOn(mergedArgs.dependsOn ?? mergedArgs.depends_on),
-      });
-      spans.push(span);
-      threadKeys.set(span.id, tk);
+    let durUs = Number(ev.dur ?? 0);
+    if (!Number.isFinite(durUs)) durUs = 0;
+    if (durUs < 0) {
+      warnings.push(`Clock skew detected on Chrome event '${String(ev.name)}': negative duration clamped to 0 ms.`);
+      durUs = 0;
+    }
+    const endNs = toNs(startUs + durUs);
+    lastNs = Math.max(lastNs, endNs);
+    finish(begin, args, endNs, false, null);
+  });
+
+  for (const stack of openStacks.values()) {
+    for (let begin = stack.pop(); begin; begin = stack.pop()) {
+      warnings.push(
+        `Unclosed Chrome 'B' event '${begin.name}' on pid=${String(begin.pid)}, tid=${String(begin.tid)}; closed at trace end.`
+      );
+      finish(begin, begin.args, lastNs, true, stack[stack.length - 1]?.id ?? null);
     }
   }
 
-  for (const [tk, stack] of openStacks.entries()) {
-    while (stack.length > 0) {
-      const begin = stack.pop()!;
-      const durUs = Math.max(0, maxTsUs - begin.tsUs);
-      warnings.push(`Unclosed Chrome 'B' event '${begin.name}' on ${tk}; closed at trace end.`);
-      const parentId = stack.length > 0 ? stack[stack.length - 1].id : null;
-      const span = makeSpan({
-        id: begin.id,
-        parentId,
-        name: begin.name,
-        service: serviceLabel(begin.pid, begin.tid, begin.args),
-        startMs: begin.tsUs / 1000,
-        durationMs: durUs / 1000,
-        status: normalizeStatus(begin.args.status ?? 'ok'),
-        attributes: begin.args,
-      });
-      spans.push(span);
-      threadKeys.set(span.id, tk);
-    }
+  if (repeatedIds > 0) {
+    warnings.push(
+      `${repeatedIds} Chrome event(s) repeat an id used earlier in the file; each was kept under an id of its own.`
+    );
   }
 
-  inferChromeParents(spans, threadKeys);
-  const originMs = normalizeRelativeStart(spans);
+  inferChromeParents(entries);
   const metadata: Record<string, unknown> = isRecord(data) && isRecord(data.metadata) ? { ...data.metadata } : {};
-  if (originMs !== null) metadata.origin_ms = originMs;
-  return { name, format: 'chrome', spans, metadata, warnings };
+  if (originUs !== null) metadata.origin_ms = originUs / 1000;
+  return { name, format: 'chrome', spans: entries.map((e) => e.span), metadata, warnings };
 }
 
 function parseFlat(data: unknown, name: string): Trace {
@@ -550,6 +590,88 @@ function percentile(sorted: number[], pct: number): number {
   return sorted[low] + (rank - low) * (sorted[high] - sorted[low]);
 }
 
+/** Hands out spans going back in time: the one that ended last before a given moment. */
+class LatestFirst {
+  private readonly spans: Span[];
+  private next = 0;
+  /** Binary heap of indices into `spans`, most preferred on top. */
+  private readonly running: number[] = [];
+
+  constructor(spans: Span[], private readonly compare: (a: Span, b: Span) => number) {
+    this.spans = [...spans].sort((a, b) => b.endMs - a.endMs);
+  }
+
+  /** Returns the span with the latest end inside [lower, upper]; `upper` must not grow between calls. */
+  pick(lower: number, upper: number): Span | null {
+    const { spans, running } = this;
+    let limit = upper;
+    for (;;) {
+      while (this.next < spans.length && spans[this.next].endMs >= limit - EPS) {
+        this.push(this.next);
+        this.next += 1;
+      }
+      while (running.length > 0) {
+        const span = spans[running[0]];
+        if (Math.min(span.endMs, upper) > Math.max(span.startMs, lower) + EPS) return span;
+        this.popTop();
+      }
+      if (this.next === spans.length || spans[this.next].endMs <= lower + EPS) return null;
+      limit = spans[this.next].endMs;
+    }
+  }
+
+  private before(a: number, b: number): boolean {
+    return (this.compare(this.spans[a], this.spans[b]) || a - b) < 0;
+  }
+
+  private push(index: number): void {
+    const heap = this.running;
+    heap.push(index);
+    let i = heap.length - 1;
+    while (i > 0) {
+      const up = (i - 1) >> 1;
+      if (!this.before(heap[i], heap[up])) break;
+      [heap[i], heap[up]] = [heap[up], heap[i]];
+      i = up;
+    }
+  }
+
+  private popTop(): void {
+    const heap = this.running;
+    const last = heap.pop()!;
+    if (heap.length === 0) return;
+    heap[0] = last;
+    let i = 0;
+    for (;;) {
+      let best = i;
+      for (const child of [2 * i + 1, 2 * i + 2]) {
+        if (child < heap.length && this.before(heap[child], heap[best])) best = child;
+      }
+      if (best === i) return;
+      [heap[i], heap[best]] = [heap[best], heap[i]];
+      i = best;
+    }
+  }
+}
+
+/** A stretch of one span that the backward walk is working through. */
+interface PathWindow {
+  span: Span;
+  start: number;
+  end: number;
+  children: LatestFirst;
+  /** The span that begins where the rest of this window ends. */
+  after: Span | null;
+  followed: Set<string>;
+}
+
+/**
+ * Walks back from the end of the trace, always continuing with what the next span was waiting for.
+ *
+ * Inside a span that is an explicit `dependsOn` predecessor of the span just left, otherwise the
+ * child that ended last; time in between belongs to the enclosing span. Every moment in which some
+ * span runs is on the path, except while a `dependsOn` edge outside any running parent is waiting.
+ */
 function computeCriticalPath(
   spansById: Map<string, Span>,
   children: Map<string, string[]>,
@@ -557,40 +679,10 @@ function computeCriticalPath(
   traceStartMs: number,
   traceEndMs: number
 ): CriticalPathResult {
-  if (spansById.size === 0) {
-    return {
-      spanIds: [],
-      spanNames: [],
-      opKeys: [],
-      totalMs: 0,
-      coveragePct: 0,
-      longestSpanId: null,
-      segments: [],
-    };
-  }
-
-  let terminal: Span | null = null;
-  for (const s of spansById.values()) {
-    if (!terminal) {
-      terminal = s;
-      continue;
-    }
-    const endDiff = round(s.endMs, 9) - round(terminal.endMs, 9);
-    const sIsRoot = s.parentId === null || !spansById.has(s.parentId) ? 1 : 0;
-    const tIsRoot = terminal.parentId === null || !spansById.has(terminal.parentId) ? 1 : 0;
-    if (
-      endDiff > 0 ||
-      (endDiff === 0 && sIsRoot > tIsRoot) ||
-      (endDiff === 0 && sIsRoot === tIsRoot && s.durationMs > terminal.durationMs)
-    ) {
-      terminal = s;
-    }
-  }
-
   const segments: CriticalPathSegment[] = [];
-  const visiting = new Set<string>();
+  const openIds = new Set<string>();
 
-  const emitSegment = (span: Span, start: number, end: number) => {
+  const emit = (span: Span, start: number, end: number) => {
     if (end > start + EPS) {
       segments.push({
         spanId: span.id,
@@ -603,114 +695,99 @@ function computeCriticalPath(
     }
   };
 
-  const walkSpan = (span: Span, winStart: number, winEnd: number) => {
-    if (winEnd <= winStart + EPS) return;
-    if (visiting.has(span.id)) {
-      emitSegment(span, winStart, winEnd);
-      return;
-    }
-    visiting.add(span.id);
-    try {
-      let curEnd = winEnd;
-      const childSpans = (children.get(span.id) ?? [])
-        .map((cid) => spansById.get(cid))
-        .filter((s): s is Span => Boolean(s) && !visiting.has(s!.id));
-
-      while (curEnd > winStart + EPS) {
-        let bestChild: Span | null = null;
-        let bestEnd = winStart;
-        for (const child of childSpans) {
-          const clippedEnd = Math.min(child.endMs, curEnd);
-          const clippedStart = Math.max(child.startMs, winStart);
-          if (clippedEnd <= clippedStart + EPS) continue;
-          if (
-            clippedEnd > bestEnd + EPS ||
-            (bestChild && Math.abs(clippedEnd - bestEnd) <= EPS && child.durationMs > bestChild.durationMs)
-          ) {
-            bestEnd = clippedEnd;
-            bestChild = child;
-          }
+  /** The `dependsOn` target of `span` that finished last, if it finished inside (lower, upper]. */
+  const predecessor = (span: Span, lower: number, upper: number, followed: Set<string>): Span | null => {
+    let best: Span | null = null;
+    for (const depId of span.dependsOn) {
+      const dep = spansById.get(depId);
+      if (!dep || openIds.has(depId) || followed.has(depId)) continue;
+      if (dep.endMs > lower + EPS && dep.endMs <= upper + EPS) {
+        if (!best || dep.endMs > best.endMs || (dep.endMs === best.endMs && dep.durationMs > best.durationMs)) {
+          best = dep;
         }
-        if (!bestChild) {
-          emitSegment(span, winStart, curEnd);
-          break;
-        }
-        if (curEnd > bestEnd + EPS) {
-          emitSegment(span, bestEnd, curEnd);
-        }
-        const childStart = Math.max(bestChild.startMs, winStart);
-        walkSpan(bestChild, childStart, bestEnd);
-
-        if (childStart > winStart + EPS && bestChild.dependsOn.length > 0) {
-          let bestDep: Span | null = null;
-          for (const depId of bestChild.dependsOn) {
-            const dep = spansById.get(depId);
-            if (!dep || visiting.has(dep.id)) continue;
-            if (dep.endMs <= childStart + EPS && dep.endMs > winStart + EPS) {
-              if (!bestDep || dep.endMs > bestDep.endMs + EPS) bestDep = dep;
-            }
-          }
-          if (bestDep) {
-            const depEnd = Math.min(bestDep.endMs, childStart);
-            const depStart = Math.max(bestDep.startMs, winStart);
-            if (depEnd > depStart + EPS) {
-              walkSpan(bestDep, depStart, depEnd);
-              curEnd = depStart;
-              continue;
-            }
-          }
-        }
-        curEnd = childStart;
       }
-    } finally {
-      visiting.delete(span.id);
+    }
+    return best;
+  };
+
+  /** Attributes [start, end] of a span to itself and its descendants. Not recursive: traces nest deeply. */
+  const walk = (first: Span, firstStart: number, firstEnd: number, firstAfter: Span | null) => {
+    const stack: PathWindow[] = [];
+    const enter = (span: Span, start: number, end: number, after: Span | null) => {
+      if (end <= start + EPS) return;
+      openIds.add(span.id);
+      const kids = (children.get(span.id) ?? []).filter((id) => !openIds.has(id)).map((id) => spansById.get(id)!);
+      stack.push({
+        span,
+        start,
+        end,
+        children: new LatestFirst(kids, (a, b) => b.durationMs - a.durationMs),
+        after,
+        followed: new Set(),
+      });
+    };
+
+    enter(first, firstStart, firstEnd, firstAfter);
+    while (stack.length > 0) {
+      const win = stack[stack.length - 1];
+      let step: Span | null = null;
+      if (win.end > win.start + EPS) {
+        if (win.after && win.after.dependsOn.length > 0) {
+          step = predecessor(win.after, win.start, win.end, win.followed);
+          if (step) win.followed.add(step.id);
+        }
+        step ??= win.children.pick(win.start, win.end);
+        if (!step) emit(win.span, win.start, win.end);
+      }
+      if (!step) {
+        openIds.delete(win.span.id);
+        stack.pop();
+        continue;
+      }
+      const stepEnd = Math.min(step.endMs, win.end);
+      const stepStart = Math.min(Math.max(step.startMs, win.start), stepEnd);
+      emit(win.span, stepEnd, win.end);
+      win.end = stepStart;
+      win.after = step;
+      enter(step, stepStart, stepEnd, null);
     }
   };
 
-  if (terminal) {
-    walkSpan(terminal, terminal.startMs, terminal.endMs);
-  }
+  /** The span or its nearest ancestor that was already running just before `moment`. */
+  const runningOwner = (span: Span, moment: number): Span | null => {
+    const seen = new Set<string>();
+    let current: Span | undefined = span;
+    while (current && !seen.has(current.id)) {
+      if (current.startMs < moment - EPS && current.endMs >= moment - EPS) return current;
+      seen.add(current.id);
+      current = current.parentId ? spansById.get(current.parentId) : undefined;
+    }
+    return null;
+  };
 
-  let safety = 0;
-  while (safety < spansById.size + 5 && segments.length > 0) {
-    safety += 1;
-    let earliestSeg = segments[0];
-    for (const seg of segments) {
-      if (seg.startMs < earliestSeg.startMs) earliestSeg = seg;
+  const isChild = (span: Span) => (span.parentId !== null && spansById.has(span.parentId) ? 1 : 0);
+  const everything = new LatestFirst(
+    [...spansById.values()],
+    (a, b) => isChild(a) - isChild(b) || b.durationMs - a.durationMs
+  );
+  const followed = new Set<string>();
+  let moment = traceEndMs;
+  let left: Span | null = null;
+  while (moment > traceStartMs + EPS) {
+    // The span just left may be a child that outlived its parent: go back to whichever ancestor
+    // was running, then to an explicit predecessor, then to any span at all.
+    let step: Span | null = left ? runningOwner(left, moment) : null;
+    const after: Span | null = step && step !== left ? left : null;
+    if (!step && left) {
+      step = predecessor(left, traceStartMs, moment, followed);
+      if (step) followed.add(step.id);
     }
-    const earliest = earliestSeg.startMs;
-    if (earliest <= traceStartMs + EPS) break;
-    const anchor = spansById.get(earliestSeg.spanId);
-    if (!anchor) break;
-
-    let prevSpan: Span | null = null;
-    for (const depId of anchor.dependsOn) {
-      const dep = spansById.get(depId);
-      if (dep && dep.startMs < earliest - EPS && dep.endMs <= earliest + EPS) {
-        if (!prevSpan || dep.endMs > prevSpan.endMs + EPS) prevSpan = dep;
-      }
-    }
-    if (!prevSpan && anchor.parentId && spansById.has(anchor.parentId)) {
-      const parent = spansById.get(anchor.parentId)!;
-      if (parent.startMs < earliest - EPS) prevSpan = parent;
-    }
-    if (!prevSpan) {
-      for (const s of spansById.values()) {
-        if (s.startMs < earliest - EPS && s.endMs >= earliest - EPS) {
-          if (
-            !prevSpan ||
-            s.startMs > prevSpan.startMs ||
-            (s.startMs === prevSpan.startMs && s.durationMs > prevSpan.durationMs)
-          ) {
-            prevSpan = s;
-          }
-        }
-      }
-    }
-    if (!prevSpan) break;
-    const winEnd = Math.min(prevSpan.endMs, earliest);
-    if (winEnd <= prevSpan.startMs + EPS) break;
-    walkSpan(prevSpan, prevSpan.startMs, winEnd);
+    step ??= everything.pick(traceStartMs, moment);
+    if (!step) break;
+    const done = segments.length;
+    walk(step, step.startMs, Math.min(step.endMs, moment), after);
+    moment = Math.min(step.startMs, moment);
+    left = segments.length > done ? spansById.get(segments[segments.length - 1].spanId)! : step;
   }
 
   segments.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
@@ -872,8 +949,8 @@ export function analyzeTrace(trace: Trace): TraceAnalysis {
 
   const spanDepth: Record<string, number> = {};
   const queue: Array<[string, number]> = roots.map((r) => [r, 0]);
-  while (queue.length > 0) {
-    const [sid, d] = queue.shift()!;
+  for (let next = 0; next < queue.length; next++) {
+    const [sid, d] = queue[next];
     if (sid in spanDepth) continue;
     spanDepth[sid] = d;
     for (const cid of children.get(sid) ?? []) {

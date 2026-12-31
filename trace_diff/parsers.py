@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import math
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
@@ -82,11 +84,13 @@ def detect_format(data: Any) -> str:
     if isinstance(data, list):
         if len(data) == 0:
             return "flat"
-        sample = next((item for item in data if isinstance(item, dict)), None)
-        if sample is None:
+        items = [item for item in data if isinstance(item, dict)]
+        if not items:
             raise ValueError("Trace JSON array must contain objects.")
-        if "ph" in sample and "ts" in sample:
+        # Any event will do: files often open with metadata events, which carry no timestamp.
+        if any("ph" in item for item in items):
             return "chrome"
+        sample = items[0]
         if any(k in sample for k in ("startMs", "start_ms", "durationMs", "duration_ms")):
             return "flat"
         if "name" in sample and ("id" in sample or "spanId" in sample):
@@ -193,27 +197,49 @@ def _parse_otlp(data: dict[str, Any], name: str) -> Trace:
     return Trace(name=name, format="otlp", spans=spans, metadata=metadata, warnings=warnings)
 
 
-def _infer_chrome_parents(spans: list[Span], thread_keys: dict[str, tuple[Any, Any]]) -> None:
-    """Assign parent_id on Chrome events using interval containment per (pid, tid)."""
-    by_thread: dict[tuple[Any, Any], list[Span]] = {}
-    for span in spans:
-        tk = thread_keys.get(span.id, (0, 0))
-        by_thread.setdefault(tk, []).append(span)
+@dataclass
+class _ChromeSpan:
+    """A finished Chrome span with its bounds in whole nanoseconds from the start of the trace."""
 
-    eps = 1e-9
+    span: Span
+    order: int
+    thread: tuple[Any, Any]
+    start_ns: int
+    end_ns: int
+    from_begin: bool
+    begin_parent: Optional[str]
+
+
+def _infer_chrome_parents(entries: list[_ChromeSpan]) -> None:
+    """Link each span without an explicit parent to the innermost span around it on the same thread.
+
+    Begin/end pairs already know which pair they were opened in, so another pair counts only if it is
+    that one; a complete ("X") event in between is closer and wins.
+    """
+    by_thread: dict[tuple[Any, Any], list[_ChromeSpan]] = {}
+    for entry in entries:
+        by_thread.setdefault(entry.thread, []).append(entry)
+
     for group in by_thread.values():
-        group.sort(key=lambda s: (s.start_ms, -s.duration_ms, s.id))
-        stack: list[Span] = []
-        for span in group:
-            while stack and stack[-1].end_ms + eps < span.start_ms:
+        group.sort(key=lambda e: (e.start_ns, -e.end_ns, e.order))
+        stack: list[_ChromeSpan] = []
+        for entry in group:
+            while stack and stack[-1].end_ns < entry.start_ns:
                 stack.pop()
-            if span.parent_id is None and stack:
-                # Prefer the innermost enclosing span
-                for candidate in reversed(stack):
-                    if candidate.start_ms <= span.start_ms + eps and span.end_ms <= candidate.end_ms + eps:
-                        span.parent_id = candidate.id
-                        break
-            stack.append(span)
+            if entry.span.parent_id is None:
+                entry.span.parent_id = entry.begin_parent
+                for outer in reversed(stack):
+                    if outer.end_ns < entry.end_ns:
+                        continue
+                    if entry.from_begin and outer.from_begin and outer.span.id != entry.begin_parent:
+                        continue
+                    entry.span.parent_id = outer.span.id
+                    break
+            stack.append(entry)
+
+
+def _first_given(*values: Any) -> Any:
+    return next((v for v in values if v is not None and v != ""), None)
 
 
 def _parse_chrome(data: Any, name: str) -> Trace:
@@ -250,160 +276,137 @@ def _parse_chrome(data: Any, name: str) -> Trace:
             return tname
         return f"pid:{pid}/tid:{tid}"
 
-    spans: list[Span] = []
-    thread_keys: dict[str, tuple[Any, Any]] = {}
-    open_stacks: dict[tuple[Any, Any], list[dict[str, Any]]] = {}
-    max_ts_us = 0.0
-    counter = 0
-
+    # Events may be written in any order, and begin/end pairs only match up in time order.
+    timed: list[tuple[float, dict[str, Any]]] = []
     for ev in events:
-        if not isinstance(ev, dict):
-            continue
-        ph = ev.get("ph")
-        if ph not in ("X", "B", "E"):
-            continue
-        ts_raw = ev.get("ts")
-        if ts_raw is None:
+        if not isinstance(ev, dict) or ev.get("ph") not in ("X", "B", "E") or ev.get("ts") is None:
             continue
         try:
-            ts_us = float(ts_raw)
+            ts_us = float(ev["ts"])
         except (TypeError, ValueError):
+            ts_us = math.nan
+        if not math.isfinite(ts_us):
             warnings.append(f"Skipping Chrome event '{ev.get('name')}' with invalid timestamp.")
             continue
-        if ts_us > max_ts_us:
-            max_ts_us = ts_us
+        timed.append((ts_us, ev))
+    timed.sort(key=lambda item: item[0])
 
-        pid = ev.get("pid", 0)
-        tid = ev.get("tid", 0)
-        tk = (pid, tid)
-        args = ev.get("args") if isinstance(ev.get("args"), dict) else {}
+    # Subtract the origin before converting: large timestamps in float milliseconds lose the last
+    # digits, and a child would then seem to end after its parent.
+    origin_us = next((ts_us for ts_us, ev in timed if ev["ph"] != "E"), None)
+    base_us = origin_us if origin_us is not None else 0.0
 
-        if ph == "X":
-            dur_raw = ev.get("dur", 0.0)
-            try:
-                dur_us = float(dur_raw)
-            except (TypeError, ValueError):
-                dur_us = 0.0
-            if dur_us < 0.0:
-                warnings.append(
-                    f"Clock skew detected on Chrome event '{ev.get('name')}': negative duration clamped to 0 ms."
-                )
-                dur_us = 0.0
-            if ts_us + dur_us > max_ts_us:
-                max_ts_us = ts_us + dur_us
-            counter += 1
-            span_id = str(args.get("id") or ev.get("id") or f"chrome-{counter}")
-            parent_raw = args.get("parentId") or args.get("parent_id")
-            parent_id = str(parent_raw) if parent_raw not in (None, "") else None
-            status = _normalize_status(args.get("status") or ("error" if args.get("error") else "ok"))
-            attrs = dict(args)
-            if ev.get("cat"):
-                attrs.setdefault("category", str(ev["cat"]))
-            attrs["pid"] = pid
-            attrs["tid"] = tid
-            span = Span(
-                id=span_id,
-                parent_id=parent_id,
-                name=str(ev.get("name") or "unnamed"),
-                service=_service_label(pid, tid, args),
-                start_ms=ts_us / 1000.0,
-                duration_ms=dur_us / 1000.0,
-                status=status,
-                attributes=attrs,
-                depends_on=_parse_depends_on(args.get("dependsOn") or args.get("depends_on")),
-            )
-            spans.append(span)
-            thread_keys[span.id] = tk
+    def _to_ns(offset_us: float) -> int:
+        return math.floor(offset_us * 1000.0 + 0.5)
 
-        elif ph == "B":
-            counter += 1
-            span_id = str(args.get("id") or ev.get("id") or f"chrome-{counter}")
-            open_stacks.setdefault(tk, []).append(
-                {
-                    "id": span_id,
-                    "name": str(ev.get("name") or "unnamed"),
-                    "ts_us": ts_us,
-                    "args": dict(args),
-                    "cat": ev.get("cat"),
-                    "pid": pid,
-                    "tid": tid,
-                }
-            )
+    entries: list[_ChromeSpan] = []
+    open_stacks: dict[tuple[Any, Any], list[dict[str, Any]]] = {}
+    used_ids: set[str] = set()
+    repeated_ids = 0
+    last_ns = 0
 
-        elif ph == "E":
-            stack = open_stacks.get(tk)
+    def _claim_id(args: dict[str, Any], ev: dict[str, Any], order: int) -> str:
+        """Use the event's own id if it is still free. Chrome also uses `id` to group events."""
+        nonlocal repeated_ids
+        given = _first_given(args.get("id"), ev.get("id"))
+        wanted = str(given) if given is not None else f"chrome-{order}"
+        span_id = wanted
+        if span_id in used_ids:
+            repeated_ids += given is not None
+            span_id = f"{wanted}#{order}"
+            while span_id in used_ids:
+                span_id += "'"
+        used_ids.add(span_id)
+        return span_id
+
+    def _finish(begin: dict[str, Any], args: dict[str, Any], end_ns: int, from_begin: bool, begin_parent: Optional[str]) -> None:
+        parent_raw = _first_given(args.get("parentId"), args.get("parent_id"))
+        attrs = dict(args)
+        if begin["cat"]:
+            attrs.setdefault("category", str(begin["cat"]))
+        attrs["pid"], attrs["tid"] = begin["thread"]
+        span = Span(
+            id=begin["id"],
+            parent_id=str(parent_raw) if parent_raw is not None else None,
+            name=begin["name"],
+            service=_service_label(*begin["thread"], args),
+            start_ms=begin["start_ns"] / 1_000_000.0,
+            duration_ms=(end_ns - begin["start_ns"]) / 1_000_000.0,
+            status=_normalize_status(args.get("status") or ("error" if args.get("error") else "ok")),
+            attributes=attrs,
+            depends_on=_parse_depends_on(_first_given(args.get("dependsOn"), args.get("depends_on"))),
+        )
+        entries.append(
+            _ChromeSpan(span, begin["order"], begin["thread"], begin["start_ns"], end_ns, from_begin, begin_parent)
+        )
+
+    for order, (ts_us, ev) in enumerate(timed, start=1):
+        start_us = ts_us - base_us
+        start_ns = _to_ns(start_us)
+        last_ns = max(last_ns, start_ns)
+        thread = (ev.get("pid", 0), ev.get("tid", 0))
+        args = ev["args"] if isinstance(ev.get("args"), dict) else {}
+
+        if ev["ph"] == "E":
+            stack = open_stacks.get(thread)
             if not stack:
                 warnings.append(
-                    f"Unmatched Chrome 'E' event '{ev.get('name')}' on pid={pid}, tid={tid}; ignored."
+                    f"Unmatched Chrome 'E' event '{ev.get('name')}' on pid={thread[0]}, tid={thread[1]}; ignored."
                 )
                 continue
             begin = stack.pop()
-            merged_args = dict(begin["args"])
-            merged_args.update(args)
-            dur_us = ts_us - begin["ts_us"]
-            if dur_us < 0.0:
-                warnings.append(
-                    f"Clock skew detected on paired B/E span '{begin['name']}': end < begin; clamped to 0 ms."
-                )
-                dur_us = 0.0
-            parent_raw = merged_args.get("parentId") or merged_args.get("parent_id")
-            if parent_raw not in (None, ""):
-                parent_id: Optional[str] = str(parent_raw)
-            elif stack:
-                parent_id = stack[-1]["id"]
-            else:
-                parent_id = None
-            status = _normalize_status(merged_args.get("status") or ("error" if merged_args.get("error") else "ok"))
-            attrs = dict(merged_args)
-            if begin.get("cat"):
-                attrs.setdefault("category", str(begin["cat"]))
-            attrs["pid"] = begin["pid"]
-            attrs["tid"] = begin["tid"]
-            span = Span(
-                id=begin["id"],
-                parent_id=parent_id,
-                name=str(begin["name"]),
-                service=_service_label(begin["pid"], begin["tid"], merged_args),
-                start_ms=begin["ts_us"] / 1000.0,
-                duration_ms=dur_us / 1000.0,
-                status=status,
-                attributes=attrs,
-                depends_on=_parse_depends_on(merged_args.get("dependsOn") or merged_args.get("depends_on")),
+            _finish(begin, {**begin["args"], **args}, start_ns, True, stack[-1]["id"] if stack else None)
+            continue
+
+        begin = {
+            "id": _claim_id(args, ev, order),
+            "order": order,
+            "name": str(ev.get("name") or "unnamed"),
+            "start_ns": start_ns,
+            "args": args,
+            "cat": ev.get("cat"),
+            "thread": thread,
+        }
+        if ev["ph"] == "B":
+            open_stacks.setdefault(thread, []).append(begin)
+            continue
+
+        try:
+            dur_us = float(ev.get("dur") or 0.0)
+        except (TypeError, ValueError):
+            dur_us = 0.0
+        if not math.isfinite(dur_us):
+            dur_us = 0.0
+        if dur_us < 0.0:
+            warnings.append(
+                f"Clock skew detected on Chrome event '{ev.get('name')}': negative duration clamped to 0 ms."
             )
-            spans.append(span)
-            thread_keys[span.id] = tk
+            dur_us = 0.0
+        end_ns = _to_ns(start_us + dur_us)
+        last_ns = max(last_ns, end_ns)
+        _finish(begin, args, end_ns, False, None)
 
     # Close any dangling B events
-    for tk, stack in open_stacks.items():
+    for thread, stack in open_stacks.items():
         while stack:
             begin = stack.pop()
-            dur_us = max(0.0, max_ts_us - begin["ts_us"])
             warnings.append(
-                f"Unclosed Chrome 'B' event '{begin['name']}' on pid={tk[0]}, tid={tk[1]}; closed at trace end."
+                f"Unclosed Chrome 'B' event '{begin['name']}' on pid={thread[0]}, tid={thread[1]}; closed at trace end."
             )
-            merged_args = dict(begin["args"])
-            parent_id = stack[-1]["id"] if stack else None
-            span = Span(
-                id=begin["id"],
-                parent_id=parent_id,
-                name=str(begin["name"]),
-                service=_service_label(begin["pid"], begin["tid"], merged_args),
-                start_ms=begin["ts_us"] / 1000.0,
-                duration_ms=dur_us / 1000.0,
-                status=_normalize_status(merged_args.get("status") or "ok"),
-                attributes=merged_args,
-            )
-            spans.append(span)
-            thread_keys[span.id] = tk
+            _finish(begin, begin["args"], last_ns, True, stack[-1]["id"] if stack else None)
 
-    _infer_chrome_parents(spans, thread_keys)
-    spans, origin_ms = _normalize_relative_start(spans)
+    if repeated_ids:
+        warnings.append(
+            f"{repeated_ids} Chrome event(s) repeat an id used earlier in the file; each was kept under an id of its own."
+        )
+
+    _infer_chrome_parents(entries)
     metadata: dict[str, Any] = {}
-    if origin_ms is not None:
-        metadata["origin_ms"] = origin_ms
+    if origin_us is not None:
+        metadata["origin_ms"] = origin_us / 1000.0
     if isinstance(data, dict) and isinstance(data.get("metadata"), dict):
         metadata.update(data["metadata"])
-    return Trace(name=name, format="chrome", spans=spans, metadata=metadata, warnings=warnings)
+    return Trace(name=name, format="chrome", spans=[e.span for e in entries], metadata=metadata, warnings=warnings)
 
 
 def _parse_flat(data: Any, name: str) -> Trace:

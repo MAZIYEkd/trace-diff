@@ -40,7 +40,7 @@ python -m trace_diff diff \
 Auto-detected from payload shape:
 
 - **OpenTelemetry OTLP JSON** (`resourceSpans -> scopeSpans -> spans`). Timestamps are normalized by subtracting the minimum `startTimeUnixNano` in exact integer nanoseconds (`int` in Python, `BigInt` in TypeScript) before converting to float milliseconds, preventing IEEE 754 precision loss on 19-digit epoch timestamps.
-- **Chrome Trace Event JSON** (`traceEvents`). Supports `ph: "X"` complete events, paired `ph: "B"/"E"` begin/end events (LIFO stack per `(pid, tid)`), and `process_name` / `thread_name` metadata events. Parent links are inferred via interval containment when `args.parentId` is absent.
+- **Chrome Trace Event JSON** (`traceEvents`). Supports `ph: "X"` complete events, paired `ph: "B"/"E"` begin/end events (LIFO stack per `(pid, tid)`), and `process_name` / `thread_name` metadata events. Events may be in any order. When `args.parentId` is absent, the parent is the innermost span around the event on the same thread, compared in whole nanoseconds from the start of the trace. Chrome also uses `id` to group events, so when an `id` repeats, every event is kept and the later ones get an id of their own, with a warning.
 - **Flat Span JSON** (array or `{ "spans": [...] }`). Accepts camelCase or snake_case fields (`id`, `parentId`, `name`, `service`, `startMs`, `durationMs`, `status`, `attributes`, `dependsOn`).
 
 ## Included sample pairs (`samples/`)
@@ -54,9 +54,9 @@ Auto-detected from payload shape:
 ## Algorithm notes & trade-offs
 
 - **Self-time via merged child intervals**: Child spans are clipped to `[parent.start, parent.end]`, sorted, and merged before subtraction. Overlapping parallel children are never double-subtracted, so self-time stays bounded in `[0, duration]`.
-- **Critical path walk**: Walks backward from the latest-ending span, attributing wall-clock intervals to the latest finishing child or explicit `depends_on` predecessor inside each active window. Shadowed parallel work is excluded from the critical path.
+- **Critical path walk**: Walks backward from the latest-ending span, attributing wall-clock intervals to the latest finishing child or explicit `depends_on` predecessor inside each active window. Shadowed parallel work is excluded from the critical path. The wait between a `depends_on` predecessor and its successor belongs to the enclosing span. A child that outlives its parent leads back to the nearest ancestor that was still running, and without one the walk continues with the span that ended last. The path therefore covers all the time in which some span runs, with one exception: a wait on a `depends_on` edge that no running parent encloses is left out, as idle gaps are. The walk uses its own stack, so nesting depth is not limited.
 - **Limitations**:
-  - Distributed clock skew (`end < start`) is clamped to `0ms` with a warning rather than modeled via NTP offsets.
+  - Distributed clock skew (`end < start`) is clamped to `0ms` with a warning rather than modeled via NTP offsets. On the critical path, a child that starts before its parent may be cut at the parent's start.
   - Comparing a single baseline trace against a single candidate trace highlights structural and critical-path changes clearly, but does not replace multi-run p95/p99 load tests when variance is high.
   - Explicit cross-service async links (`depends_on` / `trace_diff.depends_on`) must be present to connect disjoint async spans accurately.
 
