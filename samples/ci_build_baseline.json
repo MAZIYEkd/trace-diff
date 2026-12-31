@@ -1,0 +1,195 @@
+{
+  "traceEvents": [
+    {
+      "ph": "M",
+      "pid": 1,
+      "tid": 1,
+      "name": "process_name",
+      "args": {
+        "name": "ci-runner"
+      }
+    },
+    {
+      "ph": "M",
+      "pid": 1,
+      "tid": 1,
+      "name": "thread_name",
+      "args": {
+        "name": "pipeline"
+      }
+    },
+    {
+      "ph": "M",
+      "pid": 1,
+      "tid": 2,
+      "name": "thread_name",
+      "args": {
+        "name": "lint-worker"
+      }
+    },
+    {
+      "ph": "M",
+      "pid": 1,
+      "tid": 3,
+      "name": "thread_name",
+      "args": {
+        "name": "test-worker"
+      }
+    },
+    {
+      "ph": "M",
+      "pid": 1,
+      "tid": 4,
+      "name": "thread_name",
+      "args": {
+        "name": "bundler"
+      }
+    },
+    {
+      "ph": "B",
+      "pid": 1,
+      "tid": 1,
+      "name": "ci.pipeline",
+      "cat": "ci",
+      "ts": 0,
+      "args": {
+        "id": "ci-root",
+        "branch": "main",
+        "cache": "hit"
+      }
+    },
+    {
+      "ph": "E",
+      "pid": 1,
+      "tid": 1,
+      "name": "ci.pipeline",
+      "cat": "ci",
+      "ts": 14200000,
+      "args": {}
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "git.checkout",
+      "cat": "ci",
+      "ts": 0,
+      "dur": 1100000,
+      "args": {
+        "id": "ci-git",
+        "parentId": "ci-root",
+        "depth": 1
+      }
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "deps.restore_cache",
+      "cat": "ci",
+      "ts": 1100000,
+      "dur": 1800000,
+      "args": {
+        "id": "ci-deps",
+        "parentId": "ci-root",
+        "cache_hit": true,
+        "size_mb": 412
+      }
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 2,
+      "name": "eslint.check",
+      "cat": "ci",
+      "ts": 2900000,
+      "dur": 2100000,
+      "args": {
+        "id": "ci-lint",
+        "parentId": "ci-root",
+        "cached_files": 842,
+        "cold_files": 34
+      }
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 2,
+      "name": "tsc.typecheck",
+      "cat": "ci",
+      "ts": 5000000,
+      "dur": 3200000,
+      "args": {
+        "id": "ci-tsc",
+        "parentId": "ci-root",
+        "project_refs": 14
+      }
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 3,
+      "name": "vitest.unit",
+      "cat": "ci",
+      "ts": 2900000,
+      "dur": 4400000,
+      "args": {
+        "id": "ci-unit",
+        "parentId": "ci-root",
+        "workers": 4,
+        "passed": 318
+      }
+    },
+    {
+      "ph": "B",
+      "pid": 1,
+      "tid": 3,
+      "name": "playwright.e2e",
+      "cat": "ci",
+      "ts": 7300000,
+      "args": {
+        "id": "ci-e2e",
+        "parentId": "ci-root",
+        "attempt": 1,
+        "specs": 24
+      }
+    },
+    {
+      "ph": "E",
+      "pid": 1,
+      "tid": 3,
+      "name": "playwright.e2e",
+      "cat": "ci",
+      "ts": 12200000,
+      "args": {}
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 4,
+      "name": "vite.build_packages",
+      "cat": "ci",
+      "ts": 8200000,
+      "dur": 3600000,
+      "args": {
+        "id": "ci-build",
+        "parentId": "ci-root",
+        "packages": 9
+      }
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "artifact.upload",
+      "cat": "ci",
+      "ts": 12200000,
+      "dur": 2000000,
+      "args": {
+        "id": "ci-up",
+        "parentId": "ci-root",
+        "size_mb": 86
+      }
+    }
+  ]
+}

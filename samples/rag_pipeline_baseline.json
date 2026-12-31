@@ -1,0 +1,146 @@
+{
+  "name": "rag_pipeline_baseline",
+  "metadata": {
+    "scenario": "Serial retrieval + uncached system prompt prefill"
+  },
+  "spans": [
+    {
+      "id": "r1",
+      "parentId": null,
+      "name": "rag.stream_request",
+      "service": "rag-gateway",
+      "startMs": 0,
+      "durationMs": 1840,
+      "status": "ok",
+      "attributes": {
+        "top_k": 40,
+        "model": "llm-70b"
+      }
+    },
+    {
+      "id": "r2",
+      "parentId": "r1",
+      "name": "query.rewrite",
+      "service": "rag-gateway",
+      "startMs": 8,
+      "durationMs": 62,
+      "status": "ok",
+      "attributes": {
+        "tokens": 48
+      }
+    },
+    {
+      "id": "r3",
+      "parentId": "r1",
+      "name": "embed.query",
+      "service": "embedder",
+      "startMs": 70,
+      "durationMs": 148,
+      "status": "ok",
+      "attributes": {
+        "model": "bge-large",
+        "dim": 1024
+      }
+    },
+    {
+      "id": "r4",
+      "parentId": "r1",
+      "name": "qdrant.dense_search",
+      "service": "vector-db",
+      "startMs": 218,
+      "durationMs": 212,
+      "status": "ok",
+      "attributes": {
+        "collection": "docs_v4",
+        "hits": 40
+      }
+    },
+    {
+      "id": "r5",
+      "parentId": "r1",
+      "name": "bm25.lexical_search",
+      "service": "search-idx",
+      "startMs": 430,
+      "durationMs": 164,
+      "status": "ok",
+      "attributes": {
+        "hits": 40
+      }
+    },
+    {
+      "id": "r6",
+      "parentId": "r1",
+      "name": "context.dedup_merge",
+      "service": "rag-gateway",
+      "startMs": 594,
+      "durationMs": 24,
+      "status": "ok",
+      "attributes": {
+        "candidates": 56
+      }
+    },
+    {
+      "id": "r7",
+      "parentId": "r1",
+      "name": "rerank.cross_encoder",
+      "service": "reranker",
+      "startMs": 618,
+      "durationMs": 318,
+      "status": "ok",
+      "attributes": {
+        "pairs": 56,
+        "kept": 8
+      }
+    },
+    {
+      "id": "r8",
+      "parentId": "r1",
+      "name": "prompt.assemble",
+      "service": "rag-gateway",
+      "startMs": 936,
+      "durationMs": 18,
+      "status": "ok",
+      "attributes": {
+        "prompt_tokens": 6420
+      }
+    },
+    {
+      "id": "r9",
+      "parentId": "r1",
+      "name": "llm.prefill_uncached",
+      "service": "inference",
+      "startMs": 954,
+      "durationMs": 512,
+      "status": "ok",
+      "attributes": {
+        "kv_cache_hit": false,
+        "prompt_tokens": 6420
+      }
+    },
+    {
+      "id": "r10",
+      "parentId": "r1",
+      "name": "llm.decode_stream",
+      "service": "inference",
+      "startMs": 1466,
+      "durationMs": 356,
+      "status": "ok",
+      "attributes": {
+        "output_tokens": 142,
+        "tps": 398.9
+      }
+    },
+    {
+      "id": "r11",
+      "parentId": "r1",
+      "name": "telemetry.flush",
+      "service": "rag-gateway",
+      "startMs": 1822,
+      "durationMs": 18,
+      "status": "ok",
+      "attributes": {
+        "async": false
+      }
+    }
+  ]
+}

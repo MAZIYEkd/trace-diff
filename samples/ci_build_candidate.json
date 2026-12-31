@@ -1,0 +1,225 @@
+{
+  "traceEvents": [
+    {
+      "ph": "M",
+      "pid": 1,
+      "tid": 1,
+      "name": "process_name",
+      "args": {
+        "name": "ci-runner"
+      }
+    },
+    {
+      "ph": "M",
+      "pid": 1,
+      "tid": 1,
+      "name": "thread_name",
+      "args": {
+        "name": "pipeline"
+      }
+    },
+    {
+      "ph": "M",
+      "pid": 1,
+      "tid": 2,
+      "name": "thread_name",
+      "args": {
+        "name": "lint-worker"
+      }
+    },
+    {
+      "ph": "M",
+      "pid": 1,
+      "tid": 3,
+      "name": "thread_name",
+      "args": {
+        "name": "test-worker"
+      }
+    },
+    {
+      "ph": "M",
+      "pid": 1,
+      "tid": 4,
+      "name": "thread_name",
+      "args": {
+        "name": "bundler"
+      }
+    },
+    {
+      "ph": "B",
+      "pid": 1,
+      "tid": 1,
+      "name": "ci.pipeline",
+      "cat": "ci",
+      "ts": 0,
+      "args": {
+        "id": "ci-root",
+        "branch": "feat/eslint-9-bump",
+        "cache": "miss"
+      }
+    },
+    {
+      "ph": "E",
+      "pid": 1,
+      "tid": 1,
+      "name": "ci.pipeline",
+      "cat": "ci",
+      "ts": 20160000,
+      "args": {}
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "git.checkout",
+      "cat": "ci",
+      "ts": 0,
+      "dur": 1120000,
+      "args": {
+        "id": "ci-git",
+        "parentId": "ci-root",
+        "depth": 1
+      }
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "deps.restore_cache",
+      "cat": "ci",
+      "ts": 1120000,
+      "dur": 1980000,
+      "args": {
+        "id": "ci-deps",
+        "parentId": "ci-root",
+        "cache_hit": false,
+        "size_mb": 438
+      }
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 2,
+      "name": "eslint.check",
+      "cat": "ci",
+      "ts": 3100000,
+      "dur": 6850000,
+      "args": {
+        "id": "ci-lint",
+        "parentId": "ci-root",
+        "cached_files": 0,
+        "cold_files": 876,
+        "cache_bust": "config_hash"
+      }
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 2,
+      "name": "tsc.typecheck",
+      "cat": "ci",
+      "ts": 9950000,
+      "dur": 3410000,
+      "args": {
+        "id": "ci-tsc",
+        "parentId": "ci-root",
+        "project_refs": 14
+      }
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 3,
+      "name": "vitest.unit",
+      "cat": "ci",
+      "ts": 3100000,
+      "dur": 4520000,
+      "args": {
+        "id": "ci-unit",
+        "parentId": "ci-root",
+        "workers": 4,
+        "passed": 318
+      }
+    },
+    {
+      "ph": "B",
+      "pid": 1,
+      "tid": 3,
+      "name": "playwright.e2e",
+      "cat": "ci",
+      "ts": 7620000,
+      "args": {
+        "id": "ci-e2e-1",
+        "parentId": "ci-root",
+        "attempt": 1,
+        "specs": 24,
+        "status": "error",
+        "error": "timeout_waiting_for_modal"
+      }
+    },
+    {
+      "ph": "E",
+      "pid": 1,
+      "tid": 3,
+      "name": "playwright.e2e",
+      "cat": "ci",
+      "ts": 12660000,
+      "args": {}
+    },
+    {
+      "ph": "B",
+      "pid": 1,
+      "tid": 3,
+      "name": "playwright.e2e_retry",
+      "cat": "ci",
+      "ts": 12960000,
+      "args": {
+        "id": "ci-e2e-2",
+        "parentId": "ci-root",
+        "attempt": 2,
+        "specs": 24,
+        "flaky": true,
+        "dependsOn": [
+          "ci-e2e-1"
+        ]
+      }
+    },
+    {
+      "ph": "E",
+      "pid": 1,
+      "tid": 3,
+      "name": "playwright.e2e_retry",
+      "cat": "ci",
+      "ts": 18080000,
+      "args": {}
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 4,
+      "name": "vite.build_packages",
+      "cat": "ci",
+      "ts": 13360000,
+      "dur": 3840000,
+      "args": {
+        "id": "ci-build",
+        "parentId": "ci-root",
+        "packages": 9
+      }
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "artifact.upload",
+      "cat": "ci",
+      "ts": 18080000,
+      "dur": 2080000,
+      "args": {
+        "id": "ci-up",
+        "parentId": "ci-root",
+        "size_mb": 88
+      }
+    }
+  ]
+}
